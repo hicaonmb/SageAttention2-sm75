@@ -1,0 +1,7 @@
+/build
+/sageattention.egg-info
+/dist
+__pycache__
+*.so
+*.pkl
+*.vscode/
