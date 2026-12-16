@@ -15,6 +15,7 @@
  */
 
 #pragma once
+#include <cuda_runtime.h>
 #include "../utils.cuh"
 #include <cuda_fp16.h>
 #include <cuda_pipeline_primitives.h>
@@ -919,24 +920,36 @@ __device__ __forceinline__ uint32_t pack_u8x4(float a, float b, float c, float d
   return packed;
 }
 
-struct PackedU8RowSum
+/*! \brief pack_u8x4 off the XU pipe below sm_89, same bytes for [0,255] non-NaN input.
+ *
+ * cvt.rni/cvt.pack use the XU pipe on Turing and compete with the softmax ex2.
+ * fminf clamps >255, adding 2^23 rounds to nearest even into the low byte, and
+ * __byte_perm gathers the bytes.
+ */
+__device__ __forceinline__ uint32_t pack_u8x4_exact_nonneg(float a, float b, float c, float d)
 {
-  uint32_t probabilities;
-  float denominator;
-};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+  const uint32_t qa = __float_as_uint(fminf(a, 255.f) + 8388608.0f);
+  const uint32_t qb = __float_as_uint(fminf(b, 255.f) + 8388608.0f);
+  const uint32_t qc = __float_as_uint(fminf(c, 255.f) + 8388608.0f);
+  const uint32_t qd = __float_as_uint(fminf(d, 255.f) + 8388608.0f);
+  return __byte_perm(__byte_perm(qa, qb, 0x0040), __byte_perm(qc, qd, 0x0040), 0x5410);
+#else
+  return pack_u8x4(a, b, c, d);
+#endif
+}
 
-__device__ __forceinline__ PackedU8RowSum
+// Unmasked softmax domain guarantees 0 <= p <= 255 with no NaN, so use the
+// FMA/byte-perm path below sm_89 instead of the XU-pipe conversions.
+__device__ __forceinline__ uint32_t
 pack_scaled_exp2_u8x4(const int32_t a, const int32_t b, const int32_t c, const int32_t d,
                       const float scale, const float negative_m)
 {
-  const float probability_a = math::ptx_exp2(fmaf(__int2float_rz(a), scale, negative_m));
-  const float probability_b = math::ptx_exp2(fmaf(__int2float_rz(b), scale, negative_m));
-  const float probability_c = math::ptx_exp2(fmaf(__int2float_rz(c), scale, negative_m));
-  const float probability_d = math::ptx_exp2(fmaf(__int2float_rz(d), scale, negative_m));
-  const uint32_t probabilities = pack_u8x4(probability_a, probability_b, probability_c, probability_d);
-  // exact u8 sum on the CUDA core (integer dot product, values are exact)
-  const uint32_t denominator = __dp4a(probabilities, 0x01010101u, 0u);
-  return {probabilities, __uint2float_rn(denominator)};
+  const float probability_a = math::ptx_exp2(fmaf(math::i2f_exact(a), scale, negative_m));
+  const float probability_b = math::ptx_exp2(fmaf(math::i2f_exact(b), scale, negative_m));
+  const float probability_c = math::ptx_exp2(fmaf(math::i2f_exact(c), scale, negative_m));
+  const float probability_d = math::ptx_exp2(fmaf(math::i2f_exact(d), scale, negative_m));
+  return pack_u8x4_exact_nonneg(probability_a, probability_b, probability_c, probability_d);
 }
 
 template <uint32_t num_tiles_q, uint32_t num_tiles_k, uint32_t num_tiles_v>
@@ -961,7 +974,7 @@ __device__ __forceinline__ void update_mdo_i32_u8(int32_t RS[][num_tiles_k][8], 
         m_temp_i32 = max(m_temp_i32, m_local);
       }
 
-      float m_temp = fmaf(__int2float_rz(m_temp_i32), sm_scale, -exp_offset_value);
+      float m_temp = fmaf(math::i2f_exact(m_temp_i32), sm_scale, -exp_offset_value);
       m_temp = max(m_temp, __shfl_xor_sync(0xffffffff, m_temp, 0x1));
       m_temp = max(m_temp, __shfl_xor_sync(0xffffffff, m_temp, 0x2));
       const float tile_m = m_temp;
@@ -983,21 +996,23 @@ __device__ __forceinline__ void update_mdo_i32_u8(int32_t RS[][num_tiles_k][8], 
       }
 
       const float negative_m = -tile_m;
+      uint32_t d_tile_u32 = 0;
 #pragma unroll
       for (uint32_t fk = 0; fk < num_tiles_k / 2; fk++)
       {
-        const PackedU8RowSum probabilities_0 = pack_scaled_exp2_u8x4(
+        const uint32_t probabilities_0 = pack_scaled_exp2_u8x4(
             RS[fq][fk * 2][k * 2], RS[fq][fk * 2][k * 2 + 1],
             RS[fq][fk * 2][k * 2 + 4], RS[fq][fk * 2][k * 2 + 5],
             sm_scale, negative_m);
-        const PackedU8RowSum probabilities_1 = pack_scaled_exp2_u8x4(
+        const uint32_t probabilities_1 = pack_scaled_exp2_u8x4(
             RS[fq][fk * 2 + 1][k * 2], RS[fq][fk * 2 + 1][k * 2 + 1],
             RS[fq][fk * 2 + 1][k * 2 + 4], RS[fq][fk * 2 + 1][k * 2 + 5], sm_scale, negative_m);
-        RS_u8[fq][fk][k] = probabilities_0.probabilities;
-        RS_u8[fq][fk][k + 2] = probabilities_1.probabilities;
-        d[fq][k] += probabilities_0.denominator * tile_scale;
-        d[fq][k] += probabilities_1.denominator * tile_scale;
+        RS_u8[fq][fk][k] = probabilities_0;
+        RS_u8[fq][fk][k + 2] = probabilities_1;
+        d_tile_u32 = __dp4a(probabilities_0, 0x01010101u, d_tile_u32);
+        d_tile_u32 = __dp4a(probabilities_1, 0x01010101u, d_tile_u32);
       }
+      d[fq][k] = fmaf(math::i2f_exact(static_cast<int32_t>(d_tile_u32)), tile_scale, d[fq][k]);
       // reuse a dead QK score register to carry the tile scale into compute_int8_sv
       RS[fq][0][k] = __float_as_int(tile_scale);
     }
@@ -1061,7 +1076,7 @@ __device__ __forceinline__ void compute_int8_sv(const smem_t<swizzle_mode, strid
 #pragma unroll
       for (uint32_t k = 0; k < 8; k++)
       {
-        RO[fq][fv][k] = fmaf(__int2float_rn(partial[k]),
+        RO[fq][fv][k] = fmaf(math::i2f_exact(partial[k]),
                              __int_as_float(RS_scale[fq][0][(k % 4) / 2]),
                              RO[fq][fv][k]);
       }
@@ -1102,6 +1117,98 @@ load_int8_V_global_to_share(int8_t **lane_ptr, uint32_t &smem_offset,
   // *lane_ptr keeps the d-channel walk: rows are padded, no underflow guard needed
   *lane_ptr += CTA;
   *lane_ptr -= (smem_iters_col * global_to_shared_copy_lines_per_warp_per_iter) * gmem_stride;
+}
+
+// sm75 register prefetch for the attention main loop. cp.async does not exist
+// on Turing (cp_async.cuh emulates it synchronously), so the middle-tile loop
+// would expose every global load. These helpers issue one tile's 128-bit global
+// loads into registers with pinned asm (so they are in flight across the
+// following mma sequence); store_regs_to_share later writes the captured
+// vectors back to the swizzled shared offsets, recomputed with the identical
+// progression. lane_ptr/smem_offset mutations mirror load_global_to_share /
+// load_int8_V_global_to_share exactly (smem_offset nets to zero per call).
+__device__ __forceinline__ void ld_global_128b_pin(uint4 &r, const void *gptr) {
+  asm volatile("ld.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+               : "l"(gptr));
+}
+
+template <uint32_t global_to_shared_line_lanes,
+          uint32_t global_to_shared_copy_lines_per_warp_per_iter,
+          uint32_t smem_iters_row, uint32_t smem_iters_col,
+          SwizzleMode swizzle_mode, uint32_t stride, uint32_t CTA, typename T>
+__device__ __forceinline__ void prefetch_global_to_regs(
+    T **lane_ptr, uint32_t &smem_offset, const uint32_t &gmem_stride,
+    const smem_t<swizzle_mode, stride> &smem,
+    uint4 regs[smem_iters_row * smem_iters_col]) {
+  constexpr uint32_t pack_size = std::is_same<T, half>::value ? 8 : 16;
+  uint32_t v = 0;
+#pragma unroll
+  for (uint32_t i = 0; i < smem_iters_col; i++) {
+#pragma unroll
+    for (uint32_t j = 0; j < smem_iters_row; j++) {
+      ld_global_128b_pin(regs[v], *lane_ptr);
+      *lane_ptr += (global_to_shared_line_lanes * pack_size);
+      smem_offset = smem.advance_offset_by_column<global_to_shared_line_lanes>(smem_offset);
+      v++;
+    }
+    smem_offset = smem.advance_offset_by_row<global_to_shared_copy_lines_per_warp_per_iter>(
+        smem_offset - (smem_iters_row * global_to_shared_line_lanes));
+    *lane_ptr += ((global_to_shared_copy_lines_per_warp_per_iter * gmem_stride) -
+                  (smem_iters_row * global_to_shared_line_lanes * pack_size));
+  }
+  smem_offset -= (smem_iters_col * global_to_shared_copy_lines_per_warp_per_iter * stride);
+  *lane_ptr += (CTA - smem_iters_col * global_to_shared_copy_lines_per_warp_per_iter) * gmem_stride;
+}
+
+template <uint32_t global_to_shared_line_lanes,
+          uint32_t global_to_shared_copy_lines_per_warp_per_iter,
+          uint32_t smem_iters_row, uint32_t smem_iters_col,
+          SwizzleMode swizzle_mode, uint32_t stride, uint32_t CTA>
+__device__ __forceinline__ void prefetch_V_to_regs(
+    int8_t **lane_ptr, uint32_t &smem_offset, const uint32_t &gmem_stride,
+    const smem_t<swizzle_mode, stride> &smem,
+    uint4 regs[smem_iters_row * smem_iters_col]) {
+  constexpr uint32_t pack_size_int8 = 16;
+  uint32_t v = 0;
+#pragma unroll
+  for (uint32_t i = 0; i < smem_iters_col; i++) {
+#pragma unroll
+    for (uint32_t j = 0; j < smem_iters_row; j++) {
+      ld_global_128b_pin(regs[v], *lane_ptr);
+      *lane_ptr += (global_to_shared_line_lanes * pack_size_int8);
+      smem_offset = smem.advance_offset_by_column<global_to_shared_line_lanes>(smem_offset);
+      v++;
+    }
+    smem_offset = smem.advance_offset_by_row<global_to_shared_copy_lines_per_warp_per_iter>(
+        smem_offset - (smem_iters_row * global_to_shared_line_lanes));
+    *lane_ptr += ((global_to_shared_copy_lines_per_warp_per_iter * gmem_stride) -
+                  (smem_iters_row * global_to_shared_line_lanes * pack_size_int8));
+  }
+  smem_offset -= (smem_iters_col * global_to_shared_copy_lines_per_warp_per_iter * stride);
+  *lane_ptr += CTA;
+  *lane_ptr -= (smem_iters_col * global_to_shared_copy_lines_per_warp_per_iter) * gmem_stride;
+}
+
+template <uint32_t global_to_shared_line_lanes,
+          uint32_t global_to_shared_copy_lines_per_warp_per_iter,
+          uint32_t smem_iters_row, uint32_t smem_iters_col,
+          SwizzleMode swizzle_mode, uint32_t stride>
+__device__ __forceinline__ void store_regs_to_share(
+    const uint4 regs[smem_iters_row * smem_iters_col], uint32_t smem_offset,
+    const smem_t<swizzle_mode, stride> &smem) {
+  uint32_t v = 0;
+#pragma unroll
+  for (uint32_t i = 0; i < smem_iters_col; i++) {
+#pragma unroll
+    for (uint32_t j = 0; j < smem_iters_row; j++) {
+      smem.base[smem_offset] = regs[v];
+      smem_offset = smem.advance_offset_by_column<global_to_shared_line_lanes>(smem_offset);
+      v++;
+    }
+    smem_offset = smem.advance_offset_by_row<global_to_shared_copy_lines_per_warp_per_iter>(
+        smem_offset - (smem_iters_row * global_to_shared_line_lanes));
+  }
 }
 
 template <uint32_t num_warps_q, uint32_t num_warps_k, 
@@ -1394,4 +1501,3 @@ __device__ __forceinline__ void compute_fp8_sv_inst_buf(const smem_t<swizzle_mod
     }
   }
 }
-

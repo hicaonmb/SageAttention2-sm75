@@ -1065,7 +1065,9 @@ __global__ void qk_int8_pv_int8_attn_kernel(
     // Two WARP_Q=16 warps share one sub-block -> (warp_idx_q / 2) * 8.
     if constexpr (head_dim == 128 && WARP_Q == 16) {
       constexpr uint32_t quant_warps_q = CTA_Q / 32;
-      const uint32_t num_warp_block_q = gridDim.x * quant_warps_q;
+      // The quantizer writes scales per 128-row block (4 x 32-row sub-blocks),
+      // so the per-head stride is ceil(Lq/128)*32 for every CTA_Q.
+      const uint32_t num_warp_block_q = ((qo_len + 127) / 128) * 4;
       q_scale_idx = batch_id * num_qo_heads * (num_warp_block_q * 8) + head_id * (num_warp_block_q * 8) + bx * (quant_warps_q * 8) + (get_warp_idx_q<num_warps_q, num_warps_k>() / 2) * 8 + lane_id / 4;
     } else {
       const uint32_t num_warp_block_q = gridDim.x * num_warps_q;
@@ -1222,6 +1224,7 @@ __global__ void qk_int8_pv_int8_attn_kernel(
       smem_Q.ldmatrix_m8n8x4(Q_smem_offset_mma, RQ[fq]);
       Q_smem_offset_mma = smem_Q.advance_offset_by_row<16>(Q_smem_offset_mma);
     }
+
   }
 
   // load K (tile 0) with predicate
@@ -1250,8 +1253,7 @@ __global__ void qk_int8_pv_int8_attn_kernel(
   // unmasked middle tiles
 #pragma unroll
   for (uint32_t iter = 1; iter < num_iterations - 1; iter++) {
-    // ensure K is ready
-    cp_async::wait_group<1>();
+    // K(iter-1)/V(iter-1) were stored by the previous iteration
     __syncthreads();
 
     // compute QK^T
@@ -1266,35 +1268,38 @@ __global__ void qk_int8_pv_int8_attn_kernel(
           smem_Q, smem_K, RS, Q_smem_offset_mma, K_smem_offset_mma);
     }
 
+    // sm75 register double-buffer: issue tile `iter`'s global loads into
+    // registers now; the latency hides under the softmax update and the SV
+    // mma below instead of stalling the loop on a synchronous cp.async stand-in.
+    uint4 kregs[QK_smem_iters_row * K_smem_iters_col];
+    uint4 vregs[V_smem_iters_row * V_smem_iters_col];
+    prefetch_global_to_regs<global_to_shared_line_lanes_QK, global_to_shared_copy_lines_per_warp_QK,
+                            QK_smem_iters_row, K_smem_iters_col, swizzle_mode_QK,
+                            QK_SMEM_STRIDE / PACK_SIZE_QK, CTA_K>(
+        &K_lane_base_ptr, K_smem_offset_load, stride_seq_k, smem_K, kregs);
+    prefetch_V_to_regs<global_to_shared_line_lanes_V, global_to_shared_copy_lines_per_warp_V,
+                       V_smem_iters_row, V_smem_iters_col, swizzle_mode_V,
+                       V_SMEM_STRIDE / PACK_SIZE_V, CTA_K>(
+        &V_lane_base_ptr, V_smem_offset_load, stride_d_v, smem_V, vregs);
+
     uint32_t RS_u8[num_tiles_q][num_tiles_k / 2][4];
     update_mdo_i32_u8<num_tiles_q, num_tiles_k, num_tiles_v>(RS, RO, m, d, sm_scale, S_U8_OFFSET, RS_u8);
     K_idx_lane_base += CTA_K;
 
-    __syncthreads();
-
-    // load K without predicate
-    load_global_to_share<global_to_shared_line_lanes_QK, global_to_shared_copy_lines_per_warp_QK,
-                         QK_smem_iters_row, K_smem_iters_col, swizzle_mode_QK,
-                         QK_SMEM_STRIDE / PACK_SIZE_QK, CTA_K>(
-        &K_lane_base_ptr, K_smem_offset_load, stride_seq_k, smem_K);
-    cp_async::commit_group();
-
     dequant_scale = q_scale * K_scale[k_scale_idx + iter * k_scale_advance_offset];
     sm_scale = original_sm_scale * dequant_scale;
 
-    // ensure V is ready
-    cp_async::wait_group<1>();
-    __syncthreads();
-
     compute_int8_sv<num_warps_q, num_warps_k, num_tiles_q, num_tiles_k,
                     num_tiles_v, swizzle_mode_V, V_SMEM_STRIDE / PACK_SIZE_V>(smem_V, RS, RS_u8, RO);
+
     __syncthreads();
-    // load next V
-    load_int8_V_global_to_share<global_to_shared_line_lanes_V, global_to_shared_copy_lines_per_warp_V,
-                                V_smem_iters_row, V_smem_iters_col, swizzle_mode_V,
-                                V_SMEM_STRIDE / PACK_SIZE_V, CTA_K>(
-        &V_lane_base_ptr, V_smem_offset_load, stride_d_v, smem_V);
-    cp_async::commit_group();
+    // every thread has finished reading smem_K / smem_V; recycle them
+    store_regs_to_share<global_to_shared_line_lanes_QK, global_to_shared_copy_lines_per_warp_QK,
+                        QK_smem_iters_row, K_smem_iters_col, swizzle_mode_QK,
+                        QK_SMEM_STRIDE / PACK_SIZE_QK>(kregs, K_smem_offset_load, smem_K);
+    store_regs_to_share<global_to_shared_line_lanes_V, global_to_shared_copy_lines_per_warp_V,
+                        V_smem_iters_row, V_smem_iters_col, swizzle_mode_V,
+                        V_SMEM_STRIDE / PACK_SIZE_V>(vregs, V_smem_offset_load, smem_V);
 
     K_load_idx_lane_base += CTA_K;
   }
@@ -1532,7 +1537,7 @@ __global__ void qk_int8_pv_int8_attn_kernel(
 // V [B, H, N, D] (fp16/bf16) -> out [B, H, D, padded_N] (int8), scale [B, H, D]
 // =============================================================================
 namespace {
-constexpr int kVDTile = 8;
+constexpr int kVDTile = 16;
 
 __device__ __forceinline__ float warp_reduce_fmax(float val)
 {
@@ -1562,13 +1567,19 @@ template <typename T>
 __device__ __forceinline__ void load_v_tile(const T *base, float out[kVDTile])
 {
   static_assert(std::is_same<T, half>::value, "M2 quant path only supports fp16 V for now");
-  // load kVDTile (=8) consecutive d-values for one n; base is 16B-aligned
-  // (contiguous V with head_dim % 8 == 0)
-  uint4 raw = *reinterpret_cast<const uint4 *>(base);
-  const half *t = reinterpret_cast<const half *>(&raw);
+  // load kVDTile (=16) consecutive d-values for one n; base is 32B-aligned
+  // (contiguous V with head_dim % 16 == 0)
+  static_assert(kVDTile == 16, "load_v_tile expects kVDTile == 16");
+  uint4 r0 = *reinterpret_cast<const uint4 *>(base);
+  uint4 r1 = *reinterpret_cast<const uint4 *>(base + 8);
+  const half *t0 = reinterpret_cast<const half *>(&r0);
+  const half *t1 = reinterpret_cast<const half *>(&r1);
 #pragma unroll
-  for (int i = 0; i < kVDTile; i++)
-    out[i] = __half2float(t[i]);
+  for (int i = 0; i < 8; i++)
+    out[i] = __half2float(t0[i]);
+#pragma unroll
+  for (int i = 0; i < 8; i++)
+    out[8 + i] = __half2float(t1[i]);
 }
 
 // M2: single-layer per-channel int8 quantizer (absmax/127 scale, full s8 range).
@@ -1591,37 +1602,46 @@ __global__ void quant_v_int8_kernel(const T *__restrict__ v, int8_t *__restrict_
   const T *base = v + b * sb + h * sh + d0;
   constexpr int WARPS = THREADS / 32;
 
-  // ---- pass 1: per-channel absmax (threads cooperate over N) ----
-  float mx[kVDTile];
+  // ---- pass 1: per-channel absmax via sm75 packed half2 (abs + vmax2.u32) ----
+  static_assert(kVDTile == 16, "half2 absmax assumes kVDTile == 16");
+  uint32_t mx2[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+  auto absmax_u4x2 = [&](const uint4 &r0, const uint4 &r1) {
+    uint32_t a[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
 #pragma unroll
-  for (int i = 0; i < kVDTile; ++i)
-    mx[i] = 0.f;
+    for (int i = 0; i < 8; ++i) {
+      a[i] &= 0x7fff7fffu;
+      asm("vmax2.u32.u32.u32 %0, %0, %1, %2;" : "+r"(mx2[i]) : "r"(a[i]), "r"(0u));
+    }
+  };
 
-  // Load 16B (= 8 halves) strided tiles: each cta element block holds d0..d0+7
-  // with stride sn between consecutive n. We load kVDTile chunks of 8 halves.
   int n = threadIdx.x;
   const int N_body = N - 3 * THREADS;
   for (; n < N_body; n += 4 * THREADS) {
-    float t0[kVDTile], t1[kVDTile], t2[kVDTile], t3[kVDTile];
-    load_v_tile<T>(base + (int64_t)n * sn, t0);
-    load_v_tile<T>(base + (int64_t)(n + THREADS) * sn, t1);
-    load_v_tile<T>(base + (int64_t)(n + 2 * THREADS) * sn, t2);
-    load_v_tile<T>(base + (int64_t)(n + 3 * THREADS) * sn, t3);
-#pragma unroll
-    for (int di = 0; di < kVDTile; ++di) {
-      float a = fabsf(t0[di]);
-      float bb = fabsf(t1[di]);
-      float c = fabsf(t2[di]);
-      float dd = fabsf(t3[di]);
-      mx[di] = fmaxf(mx[di], fmaxf(fmaxf(a, bb), fmaxf(c, dd)));
-    }
+    const T *p0 = base + (int64_t)n * sn;
+    const T *p1 = base + (int64_t)(n + THREADS) * sn;
+    const T *p2 = base + (int64_t)(n + 2 * THREADS) * sn;
+    const T *p3 = base + (int64_t)(n + 3 * THREADS) * sn;
+    absmax_u4x2(*reinterpret_cast<const uint4 *>(p0),
+                *reinterpret_cast<const uint4 *>(p0 + 8));
+    absmax_u4x2(*reinterpret_cast<const uint4 *>(p1),
+                *reinterpret_cast<const uint4 *>(p1 + 8));
+    absmax_u4x2(*reinterpret_cast<const uint4 *>(p2),
+                *reinterpret_cast<const uint4 *>(p2 + 8));
+    absmax_u4x2(*reinterpret_cast<const uint4 *>(p3),
+                *reinterpret_cast<const uint4 *>(p3 + 8));
   }
   for (; n < N; n += THREADS) {
-    float tmp[kVDTile];
-    load_v_tile<T>(base + (int64_t)n * sn, tmp);
+    const T *p = base + (int64_t)n * sn;
+    absmax_u4x2(*reinterpret_cast<const uint4 *>(p),
+                *reinterpret_cast<const uint4 *>(p + 8));
+  }
+
+  float mx[kVDTile];
 #pragma unroll
-    for (int di = 0; di < kVDTile; ++di)
-      mx[di] = fmaxf(mx[di], fabsf(tmp[di]));
+  for (int i = 0; i < 8; ++i) {
+    half2 h2 = *reinterpret_cast<const half2 *>(&mx2[i]);
+    mx[i * 2] = __half2float(h2.x);
+    mx[i * 2 + 1] = __half2float(h2.y);
   }
 
   const int warp = threadIdx.x >> 5;
@@ -1658,29 +1678,47 @@ __global__ void quant_v_int8_kernel(const T *__restrict__ v, int8_t *__restrict_
   for (int di = 0; di < kVDTile; ++di)
     inv_sc[di] = inv_sc_sh[di];
 
-  // ---- pass 2: quantize + permute (reverse for L2 reuse) ----
+  // ---- pass 2: quantize + permute in shared memory, then 16B coalesced stores ----
   const int64_t out_row = static_cast<int64_t>((b * H + h) * D + d0);
+  __shared__ __align__(16) int8_t smem_v_out[kVDTile][THREADS];
 
-  for (int src = N - 1 - threadIdx.x; src >= 0; src -= THREADS) {
-    const int dst = (src & ~15) | inv_perm16(src & 15);
+  // Reverse block order keeps the tail of V hot in L2 from pass 1.
+  // padded_N is a multiple of CTA_K (64/128), hence always a multiple of 16.
+  const int n_blocks = (padded_N + THREADS - 1) / THREADS;
+  for (int blk = n_blocks - 1; blk >= 0; --blk) {
+    const int base_n = blk * THREADS;
+    const int src = base_n + threadIdx.x;
+    const int dst_local = (threadIdx.x & ~15) | inv_perm16(threadIdx.x & 15);
 
-    float tmp[kVDTile];
-    load_v_tile<T>(base + (int64_t)src * sn, tmp);
+    if (src < N) {
+      float tmp[kVDTile];
+      load_v_tile<T>(base + (int64_t)src * sn, tmp);
 #pragma unroll
-    for (int di = 0; di < kVDTile; ++di) {
-      int q;
-      asm volatile("cvt.rni.s32.f32 %0, %1;" : "=r"(q) : "f"(tmp[di] * inv_sc[di]));
-      q = min(max(q, -128), 127);
-      out[(out_row + di) * padded_N + dst] = (int8_t)q;
+      for (int di = 0; di < kVDTile; ++di) {
+        int q;
+        asm volatile("cvt.rni.s32.f32 %0, %1;" : "=r"(q) : "f"(tmp[di] * inv_sc[di]));
+        q = min(max(q, -128), 127);
+        smem_v_out[di][dst_local] = (int8_t)q;
+      }
+    } else if (src < padded_N) {
+#pragma unroll
+      for (int di = 0; di < kVDTile; ++di) {
+        smem_v_out[di][dst_local] = 0;
+      }
     }
-  }
+    __syncthreads();
 
-  // zero-fill the padded region [N, padded_N)
-  for (int src = N + threadIdx.x; src < padded_N; src += THREADS) {
-    const int dst = (src & ~15) | inv_perm16(src & 15);
-#pragma unroll
-    for (int di = 0; di < kVDTile; ++di)
-      out[(out_row + di) * padded_N + dst] = 0;
+    // Every block (and any 16-aligned tail) writes coalesced 16B uint4 chunks.
+    const int valid_n = min(THREADS, padded_N - base_n);
+    const int n_vec = valid_n >> 4;
+    const int total_vecs = kVDTile * n_vec;
+    if (threadIdx.x < total_vecs) {
+      const int di = threadIdx.x / n_vec;
+      const int vec_idx = threadIdx.x % n_vec;
+      const uint4 val = *reinterpret_cast<const uint4 *>(&smem_v_out[di][vec_idx << 4]);
+      *reinterpret_cast<uint4 *>(out + (out_row + di) * padded_N + base_n + (vec_idx << 4)) = val;
+    }
+    __syncthreads();
   }
 }
 
@@ -1868,7 +1906,7 @@ std::vector<torch::Tensor> quant_v_int8(torch::Tensor v, int tensor_layout)
   const int64_t sb = v.stride(0), sh = v.stride(tensor_layout == 0 ? 2 : 1), sn = v.stride(tensor_layout == 0 ? 1 : 2);
 
   if (D % kVDTile != 0)
-    throw std::invalid_argument("quant_v_int8: head_dim must be a multiple of 8");
+    throw std::invalid_argument("quant_v_int8: head_dim must be a multiple of 16");
 
   // The int8 PV kernel reads CTA_K=32-column V tiles; the quantizer
   // zero-fills [N, padded_N), and n >= kv_len gets zero probability in the
@@ -1944,6 +1982,8 @@ __global__ void qk_int8_pv_int8_attn_kernel_perthread(
   static_assert(head_dim % 64 == 0, "head_dim must be a multiple of 64");
   static_assert(CTA_K % 64 == 0);
   static_assert(CTA_Q / CTA_K <= 2); // for efficient causal implementation
+  static_assert(head_dim <= 256 && CTA_K <= 128,
+                "math::i2f_exact requires |Q.K| and |P.V| <= 2^22");
 
   constexpr uint32_t num_warps_q = CTA_Q / WARP_Q;
   constexpr uint32_t num_warps_k = CTA_K / WARP_K;
@@ -2002,7 +2042,9 @@ __global__ void qk_int8_pv_int8_attn_kernel_perthread(
   } else if constexpr (Q_GRAN == QuantGranularity::kPerThread) {
     if constexpr (head_dim == 128 && WARP_Q == 16) {
       constexpr uint32_t quant_warps_q = CTA_Q / 32;
-      const uint32_t num_warp_block_q = gridDim.x * quant_warps_q;
+      // The quantizer writes scales per 128-row block (4 x 32-row sub-blocks),
+      // so the per-head stride is ceil(Lq/128)*32 for every CTA_Q.
+      const uint32_t num_warp_block_q = ((qo_len + 127) / 128) * 4;
       q_scale_idx =
           batch_id * num_qo_heads * (num_warp_block_q * 8) +
           head_id * (num_warp_block_q * 8) + bx * (quant_warps_q * 8) +
@@ -2186,7 +2228,6 @@ __global__ void qk_int8_pv_int8_attn_kernel_perthread(
       Q_smem_offset_mma = smem_Q.advance_offset_by_row<16>(Q_smem_offset_mma);
     }
   }
-
   // load K with predicate
   load_global_to_share<global_to_shared_line_lanes_QK,
                        global_to_shared_copy_lines_per_warp_QK,
@@ -2217,8 +2258,7 @@ __global__ void qk_int8_pv_int8_attn_kernel_perthread(
 
 #pragma unroll
   for (uint32_t iter = 1; iter < num_iterations - 1; iter++) {
-    // ensure K is ready
-    cp_async::wait_group<1>();
+    // K(iter-1)/V(iter-1) were stored by the previous iteration
     __syncthreads();
 
     // compute QK^T
@@ -2233,6 +2273,22 @@ __global__ void qk_int8_pv_int8_attn_kernel_perthread(
                      QK_SMEM_STRIDE / PACK_SIZE_QK, DTypeQK>(
           smem_Q, smem_K, RS, Q_smem_offset_mma, K_smem_offset_mma);
     }
+
+    // sm75 register double-buffer in perthread kernel: issue tile `iter`'s K/V
+    // global loads into registers now so latency hides under softmax + SV mma.
+    uint4 kregs[QK_smem_iters_row * K_smem_iters_col];
+    uint4 vregs[V_smem_iters_row * V_smem_iters_col];
+    prefetch_global_to_regs<global_to_shared_line_lanes_QK,
+                            global_to_shared_copy_lines_per_warp_QK,
+                            QK_smem_iters_row, K_smem_iters_col, swizzle_mode_QK,
+                            QK_SMEM_STRIDE / PACK_SIZE_QK, CTA_K>(
+        &K_lane_base_ptr, K_smem_offset_load, stride_seq_k, smem_K, kregs);
+    prefetch_V_to_regs<global_to_shared_line_lanes_V,
+                       global_to_shared_copy_lines_per_warp_V,
+                       V_smem_iters_row, V_smem_iters_col, swizzle_mode_V,
+                       V_SMEM_STRIDE / PACK_SIZE_V, CTA_K>(
+        &V_lane_base_ptr, V_smem_offset_load, stride_d_v, smem_V, vregs);
+
     uint32_t RS_u8[num_tiles_q][num_tiles_k / 2][4];
     if constexpr (use_fused_fp32_probabilities &&
                   mask_mode == MaskMode::kNone) {
@@ -2283,35 +2339,25 @@ __global__ void qk_int8_pv_int8_attn_kernel_perthread(
     }
     K_idx_lane_base += CTA_K;
 
-    __syncthreads();
-
-    // load K without predicate
-    load_global_to_share<global_to_shared_line_lanes_QK,
-                         global_to_shared_copy_lines_per_warp_QK,
-                         QK_smem_iters_row, K_smem_iters_col, swizzle_mode_QK,
-                         QK_SMEM_STRIDE / PACK_SIZE_QK, CTA_K>(
-        &K_lane_base_ptr, K_smem_offset_load, stride_seq_k, smem_K);
-    cp_async::commit_group();
-
     dequant_scale =
         q_scale * K_scale[k_scale_idx + iter * k_scale_advance_offset];
     sm_scale = original_sm_scale * dequant_scale;
-
-    // ensure V is ready
-    cp_async::wait_group<1>();
-    __syncthreads();
 
     compute_int8_sv<num_warps_q, num_warps_k, num_tiles_q, num_tiles_k,
                     num_tiles_v, swizzle_mode_V, V_SMEM_STRIDE / PACK_SIZE_V>(
         smem_V, RS, RS_u8, RO);
     __syncthreads();
-    // load V
-    load_int8_V_global_to_share<
-        global_to_shared_line_lanes_V, global_to_shared_copy_lines_per_warp_V,
-        V_smem_iters_row, V_smem_iters_col, swizzle_mode_V,
-        V_SMEM_STRIDE / PACK_SIZE_V, CTA_K>(
-        &V_lane_base_ptr, V_smem_offset_load, stride_d_v, smem_V);
-    cp_async::commit_group();
+    // every thread has finished reading smem_K / smem_V; store prefetched tiles
+    store_regs_to_share<global_to_shared_line_lanes_QK,
+                        global_to_shared_copy_lines_per_warp_QK,
+                        QK_smem_iters_row, K_smem_iters_col, swizzle_mode_QK,
+                        QK_SMEM_STRIDE / PACK_SIZE_QK>(
+        kregs, K_smem_offset_load, smem_K);
+    store_regs_to_share<global_to_shared_line_lanes_V,
+                        global_to_shared_copy_lines_per_warp_V,
+                        V_smem_iters_row, V_smem_iters_col, swizzle_mode_V,
+                        V_SMEM_STRIDE / PACK_SIZE_V>(
+        vregs, V_smem_offset_load, smem_V);
 
     K_load_idx_lane_base += CTA_K;
   }

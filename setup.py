@@ -46,7 +46,6 @@ NVCC_FLAGS = [
     # -Xcompiler=/Zc:preprocessor: CUDA 13 CCCL's nested PP_CAT
     # (thrust::pp::sm_XXX inline namespace) only unfolds on MSVC's
     # standard-conforming preprocessor.
-    "-Xcompiler=/Zc:preprocessor",
     "-U__CUDA_NO_HALF_OPERATORS__",
     "-U__CUDA_NO_HALF_CONVERSIONS__",
     "--use_fast_math",
@@ -54,6 +53,8 @@ NVCC_FLAGS = [
     "-Xptxas=-v",
     "-diag-suppress=174", # suppress the specific warning
 ]
+if os.name == "nt":  # MSVC-only preprocessor flag; gcc on Linux treats /Zc:... as a second input file.
+    NVCC_FLAGS.append("-Xcompiler=/Zc:preprocessor")
 
 if os.name != "nt":
     # _GLIBCXX_USE_CXX11_ABI is a libstdc++ linkage detail; on Windows/MSVC
